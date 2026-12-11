@@ -24,6 +24,18 @@ from npoapi.data import (
 )
 
 
+class _ChunkReader:
+    """Wraps a binary file, so that http.client reads it in blocks of 1 MiB (rather than 8 KiB)."""
+
+    CHUNK = 1024 * 1024
+
+    def __init__(self, file):
+        self.file = file
+
+    def read(self, n: int = -1) -> bytes:
+        return self.file.read(max(n, self.CHUNK) if n and n > 0 else -1)
+
+
 class _ProgressReader:
     """
     Wraps a binary file, reporting upload progress (to stderr) while http.client reads it in blocks. When the file is
@@ -487,13 +499,22 @@ class MediaBackend(BasicBackend):
         return self.upload(mid, file, **kwargs)
 
     def upload(
-        self, mid: str, file: str, content_type: str = None, progress: bool = False, log: bool = True, **kwargs
+        self,
+        mid: str,
+        file: str,
+        content_type: str = None,
+        progress: bool = False,
+        log: bool = True,
+        chunked: bool = False,
+        **kwargs,
     ):
         """
         Uploads a file. The file is streamed, not loaded into memory.
 
         :param progress: whether to report upload progress and timing (on stderr)
         :param log: for a video that is transcoded: whether the server should stream its log in the response body
+        :param chunked: send the file with 'Transfer-Encoding: chunked' (in chunks of 1 MiB) instead of with a
+          Content-Length header
         """
         parseable_response = True
         post_fix = ""
@@ -530,11 +551,20 @@ class MediaBackend(BasicBackend):
         path = "media/upload/{}{}".format(urllib.parse.quote(mid, safe=""), post_fix)
 
         size = os.stat(file).st_size
+        self.logger.info(
+            f"Uploading {file} ({size / (1024 * 1024):.1f} MiB, {content_type}) "
+            + (f"chunked, in chunks of {_ChunkReader.CHUNK // (1024 * 1024)} MiB" if chunked else "with Content-Length")
+        )
         with open(file, "rb") as f:
-            body = _ProgressReader(f, size) if progress else f
+            body = _ProgressReader(f, size) if progress else _ChunkReader(f)
             try:
                 response = self.post_bytes_to_response(
-                    path, body, content_type=content_type, content_length=size, accept="", **kwargs
+                    path,
+                    body,
+                    content_type=content_type,
+                    content_length=None if chunked else size,
+                    accept="",
+                    **kwargs,
                 )
             finally:
                 if progress:

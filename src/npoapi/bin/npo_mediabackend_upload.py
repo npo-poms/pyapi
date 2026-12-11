@@ -34,10 +34,22 @@ def mediabackend_upload():
         help="When transcoding a video: whether the server should stream its log in the response (default: true)",
     )
 
+    client.add_argument(
+        "--chunked",
+        action="store_true",
+        help="Send the file with 'Transfer-Encoding: chunked' rather than with a Content-Length header",
+    )
+
     args = client.parse_args()
     mid, file = args.mid, args.file
 
-    client.upload(mid=mid, file=file, progress=not args.no_progress, log=args.log)
+    client.upload(
+        mid=mid,
+        file=file,
+        progress=not args.no_progress,
+        log=args.log,
+        chunked=args.chunked,
+    )
 
 
 if __name__ == "__main__":
