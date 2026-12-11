@@ -45,6 +45,7 @@ class MediaS3(NpoApiBase):
         access_key: str | None = None,
         secret_access_key: str | None = None,
         region: str | None = None,
+        profile: str | None = None,
         max_pool_connections: int = 25,
         debug: bool = False,
         interactive: bool = True,
@@ -53,6 +54,7 @@ class MediaS3(NpoApiBase):
         self._access_key = access_key
         self._secret_access_key = secret_access_key
         self._region = region
+        self._profile = profile
         self._max_pool_connections = max_pool_connections
         self._client = None
 
@@ -69,18 +71,41 @@ class MediaS3(NpoApiBase):
         return f"s3://{self.bucket}"
 
     def _get_client(self):
+        """Create the boto3 S3 client.
+
+        Explicit keys (constructor arguments, S3_ACCESS_KEY / S3_SECRET_ACCESS_KEY from the
+        environment or creds.properties) take precedence. Otherwise an AWS profile from
+        ~/.aws/credentials is used: the *profile* argument, S3_PROFILE or AWS_PROFILE, or else a
+        profile named after the environment (e.g. [prod], [acc]) when it exists. If none of these
+        apply, boto's default credential chain ([default]) is used.
+        """
         if self._client is None:
 
             def resolve(arg, key):
                 return arg or os.environ.get(key) or self.settings.get(key)
 
-            self._client = boto3.client(
-                "s3",
-                aws_access_key_id=resolve(self._access_key, "S3_ACCESS_KEY"),
-                aws_secret_access_key=resolve(self._secret_access_key, "S3_SECRET_ACCESS_KEY"),
-                region_name=resolve(self._region, "S3_REGION"),
-                config=botocore.client.Config(max_pool_connections=self._max_pool_connections),
-            )
+            access_key = resolve(self._access_key, "S3_ACCESS_KEY")
+            secret_access_key = resolve(self._secret_access_key, "S3_SECRET_ACCESS_KEY")
+            region = resolve(self._region, "S3_REGION")
+            config = botocore.client.Config(max_pool_connections=self._max_pool_connections)
+
+            if access_key:
+                self.profile_used = None
+                session = boto3.session.Session()
+                self._client = session.client(
+                    "s3",
+                    aws_access_key_id=access_key,
+                    aws_secret_access_key=secret_access_key,
+                    region_name=region,
+                    config=config,
+                )
+            else:
+                profile = resolve(self._profile, "S3_PROFILE") or os.environ.get("AWS_PROFILE")
+                if profile is None and self.actualenv in boto3.session.Session().available_profiles:
+                    profile = self.actualenv
+                self.profile_used = profile
+                session = boto3.session.Session(profile_name=profile)
+                self._client = session.client("s3", region_name=region, config=config)
         return self._client
 
     def _get_raw(
