@@ -1,6 +1,8 @@
 import codecs
 import logging
 import os
+import sys
+import threading
 import time
 import urllib.parse
 from datetime import datetime
@@ -20,6 +22,71 @@ from npoapi.data import (
     Prediction,
     StreamingStatus,
 )
+
+
+class _ProgressReader:
+    """
+    Wraps a binary file, reporting upload progress (to stderr) while http.client reads it in blocks. When the file is
+    exhausted (the request body is completely sent), it keeps reporting how long it is waiting for the response, until
+    :meth:`responded` is called.
+    """
+
+    CHUNK = 1024 * 1024
+
+    def __init__(self, file, size: int, out=sys.stderr):
+        self.file = file
+        self.size = size
+        self.out = out
+        self.tty = out.isatty()
+        self.uploaded = 0
+        self.started = None
+        self.sent = None
+        self.last_report = 0.0
+        self._responded = threading.Event()
+
+    def read(self, n: int = -1) -> bytes:
+        if self.started is None:
+            self.started = self.last_report = time.monotonic()
+        chunk = self.file.read(max(n, self.CHUNK) if n and n > 0 else -1)
+        self.uploaded += len(chunk)
+        if chunk:
+            self._report()
+        elif self.sent is None:
+            self.sent = time.monotonic()
+            self._report(force=True)
+            self._print(f"Request sent in {self.sent - self.started:.1f}s, waiting for response", end="\n")
+            threading.Thread(target=self._show_waiting, daemon=True).start()
+        return chunk
+
+    def _print(self, message: str, end: str | None = None):
+        if end is None:
+            end = "" if self.tty else "\n"
+        print(("\r" if self.tty else "") + message, end=end, file=self.out, flush=True)
+
+    def _report(self, force: bool = False):
+        now = time.monotonic()
+        if not force and now - self.last_report < (0.2 if self.tty else 10):
+            return
+        self.last_report = now
+        elapsed = now - self.started
+        mib = 1024 * 1024
+        self._print(
+            f"Uploaded {self.uploaded / mib:.1f}/{self.size / mib:.1f} MiB "
+            f"({self.uploaded / max(self.size, 1):.0%}, {elapsed:.0f}s, {self.uploaded / mib / max(elapsed, 0.001):.1f} MiB/s)",
+            end="\n" if force else None,
+        )
+
+    def _show_waiting(self):
+        while not self._responded.wait(1 if self.tty else 10):
+            self._print(f"Waiting {time.monotonic() - self.sent:.0f}s")
+
+    def responded(self):
+        if self._responded.is_set():
+            return
+        self._responded.set()
+        now = time.monotonic()
+        if self.sent is not None:
+            self._print(f"Response after waiting {now - self.sent:.1f}s (total {now - self.started:.1f}s)", end="\n")
 
 
 class MediaBackend(BasicBackend):
@@ -419,7 +486,15 @@ class MediaBackend(BasicBackend):
             return "not an mp3 " + file
         return self.upload(mid, file, **kwargs)
 
-    def upload(self, mid: str, file: str, content_type: str = None, **kwargs):
+    def upload(
+        self, mid: str, file: str, content_type: str = None, progress: bool = False, log: bool = True, **kwargs
+    ):
+        """
+        Uploads a file. The file is streamed, not loaded into memory.
+
+        :param progress: whether to report upload progress and timing (on stderr)
+        :param log: for a video that is transcoded: whether the server should stream its log in the response body
+        """
         parseable_response = True
         post_fix = ""
         encryption = kwargs.get("encryption", None)
@@ -445,6 +520,7 @@ class MediaBackend(BasicBackend):
                     "NORMAL" if priority is None else priority,
                 )
                 parseable_response = False
+                kwargs["log"] = "true" if log else "false"
         if content_type.startswith("audio/"):
             if encryption is not None or priority is not None:
                 raise "encryption and priority only for video"
@@ -453,16 +529,24 @@ class MediaBackend(BasicBackend):
 
         path = "media/upload/{}{}".format(urllib.parse.quote(mid, safe=""), post_fix)
 
+        size = os.stat(file).st_size
         with open(file, "rb") as f:
-            response = self.post_bytes_to_response(
-                path, f, content_type=content_type, content_length=os.stat(file).st_size, accept="", **kwargs
-            )
-            self.logger.info(f"Response: {str(response)}")
+            body = _ProgressReader(f, size) if progress else f
+            try:
+                response = self.post_bytes_to_response(
+                    path, body, content_type=content_type, content_length=size, accept="", **kwargs
+                )
+            finally:
+                if progress:
+                    body.responded()
             if response is None:
                 self.logger.error("No response")
                 return "no response"
             else:
-                result = self.write_response(response, buffer_size=1, capture=True)
+                self.logger.info(f"Response: {response.status} {response.reason}")
+                for name, value in response.getheaders():
+                    self.logger.info(f"  {name}: {value}")
+                result = self._stream_body(response, reader=body if progress else None)
                 if parseable_response:
                     try:
                         from npoapi.data import poms
@@ -473,6 +557,32 @@ class MediaBackend(BasicBackend):
                         return None
                 else:
                     return result
+
+    def _stream_body(self, response, reader: "_ProgressReader | None" = None) -> str:
+        """
+        Copies the response body to stdout as it arrives (read1 returns whatever is available, so slowly streamed
+        output, like transcoding progress, shows up immediately), and returns it as a string.
+        """
+        import codecs
+
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        result = []
+        received = 0
+        while chunk := response.read1(8192):
+            received += len(chunk)
+            text = decoder.decode(chunk)
+            result.append(text)
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        text = decoder.decode(b"", final=True)
+        result.append(text)
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        response.close()
+        if reader is not None and reader.started is not None:
+            message = f"Body: {received} bytes" if received else "Body: empty"
+            print(f"{message}, completed after {time.monotonic() - reader.started:.1f}s", file=sys.stderr, flush=True)
+        return "".join(result)
 
     @override
     def accept_choices(self) -> dict[str, str]:
