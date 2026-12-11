@@ -7,7 +7,7 @@ from datetime import datetime
 from xml.dom import minidom
 
 import magic
-from typing_extensions import override
+from typing_extensions import deprecated, override
 
 from npoapi import data
 from npoapi.base import DEFAULT_BINDING
@@ -316,6 +316,7 @@ class MediaBackend(BasicBackend):
     def add_image(self, mid: str, image) -> str:
         return self.post_to("media/media/" + mid + "/image", image, accept="text/plain")[0]
 
+    @deprecated("The itemize endpoint has been disabled in the media backend")
     def itemize(self, mid: str, itemize) -> str:
         iobject = self.to_object(itemize)
         if mid is None:
